@@ -221,7 +221,11 @@ function App() {
                     disabled={busy}
                     onClick={() => void run('close_session')}
                   >
-                    结束当前会话
+                    {state === 'paused'
+                      ? data.session.autoCloseInSec != null
+                        ? '立即释放'
+                        : '释放虚拟屏'
+                      : '结束当前会话'}
                   </button>
                 )}
                 {offerRestart && (

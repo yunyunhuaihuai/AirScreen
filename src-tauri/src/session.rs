@@ -19,8 +19,136 @@ pub struct Session {
     pub hint: String,
     pub offer_restart: bool,
     pub offer_close_session: bool,
+    pub auto_close_in_sec: Option<u32>,
     pub evidence: String,
     pub events: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseReleaseAction {
+    None,
+    Countdown(u32),
+    TriggerNow,
+    Failed,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct PauseAutoRelease {
+    pid: u32,
+    paused_since_ms: Option<i64>,
+    attempts: u8,
+    next_retry_ms: i64,
+    completed: bool,
+    failed: bool,
+}
+
+impl PauseAutoRelease {
+    pub fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    pub fn evaluate(
+        &mut self,
+        pid: u32,
+        eligible: bool,
+        delay_sec: Option<u32>,
+        now_ms: i64,
+    ) -> PauseReleaseAction {
+        if self.pid != pid {
+            *self = Self {
+                pid,
+                ..Default::default()
+            };
+        }
+        if !eligible {
+            *self = Self {
+                pid,
+                ..Default::default()
+            };
+            return PauseReleaseAction::None;
+        }
+        let Some(delay) = delay_sec else {
+            self.paused_since_ms = None;
+            self.attempts = 0;
+            self.next_retry_ms = 0;
+            self.failed = false;
+            self.completed = false;
+            return PauseReleaseAction::None;
+        };
+        if self.completed {
+            return PauseReleaseAction::None;
+        }
+        if self.failed {
+            return PauseReleaseAction::Failed;
+        }
+        let since = *self.paused_since_ms.get_or_insert(now_ms);
+        let deadline_ms = since
+            .saturating_add(i64::from(delay) * 1000)
+            .max(self.next_retry_ms);
+        if now_ms >= deadline_ms {
+            PauseReleaseAction::TriggerNow
+        } else {
+            let rem = ((deadline_ms - now_ms) as u64).div_ceil(1000).max(1) as u32;
+            PauseReleaseAction::Countdown(rem)
+        }
+    }
+
+    pub fn on_success(&mut self) {
+        self.completed = true;
+        self.failed = false;
+    }
+
+    pub fn on_failure(&mut self, now_ms: i64) {
+        self.attempts = self.attempts.saturating_add(1);
+        if self.attempts >= 2 {
+            self.failed = true;
+        } else {
+            self.next_retry_ms = now_ms.saturating_add(5_000);
+        }
+    }
+}
+
+pub fn apply_pause_release(
+    session: &mut Session,
+    host: &CoreHost,
+    layout: &Layout,
+    action: PauseReleaseAction,
+    completed: bool,
+) {
+    if !(host.running
+        && session.state == "paused"
+        && layout.mobile.is_some()
+        && session.hint.is_empty())
+    {
+        return;
+    }
+    match action {
+        PauseReleaseAction::Countdown(sec) => {
+            session.auto_close_in_sec = Some(sec);
+            session.offer_close_session = host.authenticated;
+            session.hint = format!("串流已暂停，将在 {sec} 秒后自动释放虚拟屏");
+        }
+        PauseReleaseAction::TriggerNow => {
+            session.auto_close_in_sec = Some(0);
+            session.offer_close_session = host.authenticated;
+            session.hint = "串流已暂停，正在自动释放虚拟屏…".into();
+        }
+        PauseReleaseAction::Failed => {
+            session.auto_close_in_sec = None;
+            session.offer_close_session = host.authenticated;
+            session.offer_restart = true;
+            session.hint = "自动释放虚拟屏失败，请手动释放或重启核心".into();
+        }
+        PauseReleaseAction::None => {
+            session.auto_close_in_sec = None;
+            session.offer_close_session = host.authenticated;
+            session.hint = if completed {
+                "正在释放虚拟屏…".into()
+            } else {
+                "串流已暂停，虚拟屏仍处于扩展状态".into()
+            };
+        }
+    }
 }
 
 #[derive(Default)]
@@ -374,5 +502,117 @@ mod tests {
         assert_eq!(t.scan(&h, &l, None).state, "paused");
         h.pid = 100;
         assert_eq!(t.scan(&h, &l, None).state, "ready");
+    }
+
+    #[test]
+    fn pause_auto_release_countdown_cancel_pid_and_retry() {
+        let mut pr = PauseAutoRelease::default();
+        // Countdown progression for 10s grace period
+        assert_eq!(
+            pr.evaluate(10, true, Some(10), 1_000),
+            PauseReleaseAction::Countdown(10)
+        );
+        assert_eq!(
+            pr.evaluate(10, true, Some(10), 5_100),
+            PauseReleaseAction::Countdown(6)
+        );
+        assert_eq!(
+            pr.evaluate(10, true, Some(10), 10_200),
+            PauseReleaseAction::Countdown(1)
+        );
+        assert_eq!(
+            pr.evaluate(10, true, Some(10), 11_000),
+            PauseReleaseAction::TriggerNow
+        );
+
+        // Cancel on reconnect (eligible = false)
+        assert_eq!(
+            pr.evaluate(10, false, Some(10), 11_500),
+            PauseReleaseAction::None
+        );
+        assert_eq!(
+            pr.evaluate(10, true, Some(10), 20_000),
+            PauseReleaseAction::Countdown(10)
+        );
+
+        // Reset on PID change
+        assert_eq!(
+            pr.evaluate(11, true, Some(10), 25_000),
+            PauseReleaseAction::Countdown(10)
+        );
+
+        // Immediate mode (0s) triggers right away
+        assert_eq!(
+            pr.evaluate(11, true, Some(0), 25_000),
+            PauseReleaseAction::TriggerNow
+        );
+
+        // Disabled mode (None) clears countdown and sets manual hint
+        let h = CoreHost {
+            running: true,
+            authenticated: true,
+            pid: 11,
+            ..Default::default()
+        };
+        let l = Layout {
+            mobile: Some(0),
+            screens: vec![crate::display::Screen::default()],
+            ..Default::default()
+        };
+        let action_off = pr.evaluate(11, true, None, 25_000);
+        assert_eq!(action_off, PauseReleaseAction::None);
+        let mut s_off = Session {
+            state: "paused".into(),
+            ..Default::default()
+        };
+        apply_pause_release(&mut s_off, &h, &l, action_off, pr.is_completed());
+        assert_eq!(s_off.auto_close_in_sec, None);
+        assert!(s_off.offer_close_session);
+        assert!(!s_off.offer_restart);
+        assert!(s_off.hint.contains("手动") || s_off.hint.contains("扩展状态"));
+
+        // on_success prevents re-trigger until eligible resets
+        assert_eq!(
+            pr.evaluate(11, true, Some(0), 26_000),
+            PauseReleaseAction::TriggerNow
+        );
+        pr.on_success();
+        assert!(pr.is_completed());
+        assert_eq!(
+            pr.evaluate(11, true, Some(0), 27_000),
+            PauseReleaseAction::None
+        );
+        assert_eq!(
+            pr.evaluate(11, false, Some(0), 28_000),
+            PauseReleaseAction::None
+        );
+        assert!(!pr.is_completed());
+
+        // on_failure retries once after 5s then transitions to Failed with offer_restart
+        assert_eq!(
+            pr.evaluate(11, true, Some(0), 30_000),
+            PauseReleaseAction::TriggerNow
+        );
+        pr.on_failure(30_000);
+        assert_eq!(
+            pr.evaluate(11, true, Some(0), 31_000),
+            PauseReleaseAction::Countdown(4)
+        );
+        assert_eq!(
+            pr.evaluate(11, true, Some(0), 35_000),
+            PauseReleaseAction::TriggerNow
+        );
+        pr.on_failure(35_000);
+        let failed_action = pr.evaluate(11, true, Some(0), 40_000);
+        assert_eq!(failed_action, PauseReleaseAction::Failed);
+        let mut s_fail = Session {
+            state: "paused".into(),
+            ..Default::default()
+        };
+        apply_pause_release(&mut s_fail, &h, &l, failed_action, pr.is_completed());
+        assert_eq!(s_fail.auto_close_in_sec, None);
+        assert!(s_fail.offer_close_session);
+        assert!(s_fail.offer_restart);
+        assert!(s_fail.hint.contains("失败"));
     }
 }

@@ -49,6 +49,7 @@ try {
   for (const [name, width, height, theme, scale, screens, mode] of [
     ['idle', 840, 580, 'light', 1, [primary, laptop], 'unknown'],
     ['three', 840, 580, 'light', 1, [primary, laptop, v], 'extend'],
+    ['paused', 840, 580, 'light', 1, [primary, laptop, v], 'extend'],
     ['recovery', 710, 510, 'light', 1.25, [primary, laptop, v], 'extend'],
     [
       'dark',
@@ -95,6 +96,7 @@ try {
       minimizeToTray: true,
       autoStart: false,
       autoStartCore: true,
+      autoCloseOnPauseSec: 10,
       shortcuts: ['Ctrl+Alt+F9', 'Ctrl+Alt+F10', 'Ctrl+Alt+Shift+F11'],
     }
     const snapshot = {
@@ -118,11 +120,20 @@ try {
         hint: '',
         offerRestart: false,
         offerCloseSession: false,
+        autoCloseInSec: null,
         evidence: '内置核心接口',
         events: [],
       },
     }
-    if (name === 'recovery') {
+    if (name === 'paused') {
+      Object.assign(snapshot.session, {
+        state: 'paused',
+        hint: '串流已暂停，将在 7 秒后自动释放虚拟屏',
+        offerRestart: false,
+        offerCloseSession: true,
+        autoCloseInSec: 7,
+      })
+    } else if (name === 'recovery') {
       Object.assign(snapshot.session, {
         state: 'error',
         hint: '串流可能仍在传主屏',
@@ -202,10 +213,17 @@ try {
       assert.doesNotMatch(drawerText, /打开 Apollo 管理页面/)
       assert.doesNotMatch(drawerText, /授权读取在线客户端/)
       assert.match(drawerText, /NVIDIA GeForce GTX 1650 Ti/)
+      assert.match(drawerText, /暂停后自动释放虚拟屏/)
       assert.match(drawerText, /SudoVDA 虚拟屏驱动/)
       assert.match(drawerText, /局域网防火墙/)
       assert.match(drawerText, /检测到旧版 Apollo 配置/)
       await shot('settings')
+      await page.getByRole('combobox', { name: '暂停后自动释放虚拟屏' }).click()
+      await page.getByRole('option', { name: '30 秒' }).click()
+      assert.equal(
+        await page.evaluate(() => window.ipcLog.find(([c]) => c === 'save')[1].prefs.autoCloseOnPauseSec),
+        30,
+      )
       const audio = page.getByRole('switch', { name: '将声音传到平板' })
       assert.equal(await audio.getAttribute('aria-checked'), 'true')
       await audio.click()
@@ -213,6 +231,15 @@ try {
       assert.equal(
         await page.evaluate(() => window.ipcLog.find(([c]) => c === 'core_save_config')[1].patch.streamAudio),
         false,
+      )
+    } else if (name === 'paused') {
+      const hintBar = page.locator('.hint-bar')
+      assert.match(await hintBar.innerText(), /将在 7 秒后自动释放虚拟屏/)
+      await hintBar.getByRole('button', { name: '立即释放' }).click()
+      await page.waitForSelector('.toast')
+      assert.deepEqual(
+        await page.evaluate(() => window.calls.map((a) => a.cmd)),
+        ['close_session'],
       )
     } else if (name === 'recovery') {
       await page.getByRole('button', { name: '结束当前会话' }).click()

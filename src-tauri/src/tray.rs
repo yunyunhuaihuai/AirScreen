@@ -38,7 +38,11 @@ pub fn refresh(a: &AppHandle, s: &Snapshot) -> tauri::Result<()> {
     let title = match s.session.state.as_str() {
         "streaming" => format!("{} · 正在串流", s.session.name),
         "ready" => "虚拟屏已就绪".into(),
-        "paused" => "串流已暂停或断开".into(),
+        "paused" => match s.session.auto_close_in_sec {
+            Some(0) => "串流已暂停 · 正在释放虚拟屏".into(),
+            Some(sec) => format!("串流已暂停 · {sec} 秒后释放虚拟屏"),
+            None => "串流已暂停或断开".into(),
+        },
         "waiting" => "等待设备连接".into(),
         "connecting" => "正在建立连接".into(),
         "missing" => "核心文件缺失".into(),

@@ -239,6 +239,58 @@ export default function Settings({
                 <span />
               </button>
             </Row>
+            <Row name="暂停后自动释放虚拟屏">
+              <Select.Root
+                value={p.autoCloseOnPauseSec == null ? 'off' : String(p.autoCloseOnPauseSec)}
+                onValueChange={(v) =>
+                  void change({ ...p, autoCloseOnPauseSec: v === 'off' ? null : Number(v) })
+                }
+              >
+                <Select.Trigger
+                  className="field compact justify-between pause-select"
+                  aria-label="暂停后自动释放虚拟屏"
+                >
+                  <Select.Value />
+                  <Select.Icon>
+                    <ChevronDown size={15} />
+                  </Select.Icon>
+                </Select.Trigger>
+                <Select.Portal>
+                  <Select.Content position="popper" sideOffset={4} className="options">
+                    <Select.Viewport>
+                      <Select.Item value="off">
+                        <Select.ItemText>关闭</Select.ItemText>
+                        <Select.ItemIndicator>
+                          <Check size={14} />
+                        </Select.ItemIndicator>
+                      </Select.Item>
+                      {[
+                        ['0', '立即'],
+                        ['10', '10 秒（默认）'],
+                        ['30', '30 秒'],
+                        ['60', '60 秒'],
+                        ...(p.autoCloseOnPauseSec != null &&
+                        ![0, 10, 30, 60].includes(p.autoCloseOnPauseSec)
+                          ? [[String(p.autoCloseOnPauseSec), `${p.autoCloseOnPauseSec} 秒`]]
+                          : []),
+                      ].map(([val, label]) => (
+                        <Select.Item key={val} value={val}>
+                          <Select.ItemText>{label}</Select.ItemText>
+                          <Select.ItemIndicator>
+                            <Check size={14} />
+                          </Select.ItemIndicator>
+                        </Select.Item>
+                      ))}
+                    </Select.Viewport>
+                  </Select.Content>
+                </Select.Portal>
+              </Select.Root>
+            </Row>
+            <div className="explain">
+              {p.autoCloseOnPauseSec != null
+                ? '断连后自动结束虚拟屏会话，让窗口和鼠标回到主屏。平板直接锁屏或断网时，核心会先等待约 10 秒心跳超时。'
+                : '暂停时保留虚拟屏以便快速重连，可在界面提示条或托盘菜单手动释放。'}
+            </div>
             {h.ips.length > 0 && (
               <Row name="局域网 IPv4">
                 <span className="value">{h.ips.join(' / ')}</span>

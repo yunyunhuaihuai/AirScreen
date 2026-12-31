@@ -37,6 +37,7 @@ export type Session = {
   hint: string
   offerRestart: boolean
   offerCloseSession: boolean
+  autoCloseInSec?: number | null
   name: string
   evidence: string
   events: string[]
@@ -48,6 +49,7 @@ export type Prefs = {
   minimizeToTray: boolean
   autoStart: boolean
   autoStartCore: boolean
+  autoCloseOnPauseSec: number | null
   shortcuts: string[]
 }
 export type PairedClient = {

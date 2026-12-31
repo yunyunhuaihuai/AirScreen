@@ -10,7 +10,7 @@ use airscreen::{
         MigrationSummary,
     },
     display::{self, Layout, Res},
-    session::{Session, SessionTracker},
+    session::{PauseAutoRelease, PauseReleaseAction, Session, SessionTracker},
     settings::{self, Prefs},
     topology::{self, Change},
 };
@@ -48,6 +48,7 @@ struct State {
     supervisor: Mutex<CoreSupervisor>,
     api: Mutex<ApiClient>,
     tracker: Mutex<SessionTracker>,
+    pause_release: Mutex<PauseAutoRelease>,
     snapshot: Mutex<Snapshot>,
     busy: Mutex<()>,
     saving: Mutex<()>,
@@ -75,6 +76,7 @@ impl State {
             supervisor: Mutex::new(CoreSupervisor::default()),
             api: Mutex::new(ApiClient::default()),
             tracker: Mutex::new(SessionTracker::default()),
+            pause_release: Mutex::new(PauseAutoRelease::default()),
             snapshot: Mutex::new(Snapshot::default()),
             busy: Mutex::new(()),
             saving: Mutex::new(()),
@@ -206,6 +208,47 @@ fn refresh(a: &AppHandle, display_changed: bool) {
     if !layout.warning.is_empty() {
         session.state = "error".into();
     }
+    let delay_sec = state.prefs.lock().unwrap().auto_close_on_pause_sec;
+    let eligible = host.running
+        && host.authenticated
+        && session.state == "paused"
+        && layout.mobile.is_some()
+        && layout.warning.is_empty();
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let mut action = state
+        .pause_release
+        .lock()
+        .unwrap()
+        .evaluate(host.pid, eligible, delay_sec, now_ms);
+    if action == PauseReleaseAction::TriggerNow {
+        let close_res = {
+            let sup = state.supervisor.lock().unwrap();
+            let mut api = state.api.lock().unwrap();
+            let cred = state.cred.lock().unwrap();
+            api.close_active_app(&sup, &cred)
+        };
+        match close_res {
+            Ok(()) => {
+                state.pause_release.lock().unwrap().on_success();
+                settings::log(if delay_sec == Some(0) {
+                    "串流已暂停，已自动释放虚拟屏"
+                } else {
+                    "串流暂停超时，已自动释放虚拟屏"
+                });
+                DIRTY.store(true, Release);
+                action = PauseReleaseAction::None;
+            }
+            Err(e) => {
+                let mut pr = state.pause_release.lock().unwrap();
+                pr.on_failure(now_ms);
+                action = pr.evaluate(host.pid, eligible, delay_sec, now_ms);
+                drop(pr);
+                settings::log(&format!("自动释放虚拟屏未完成：{e}"));
+            }
+        }
+    }
+    let completed = state.pause_release.lock().unwrap().is_completed();
+    airscreen::session::apply_pause_release(&mut session, &host, &layout, action, completed);
     let data = Snapshot {
         layout,
         session,
@@ -479,7 +522,11 @@ async fn save(app: AppHandle, prefs: Prefs) -> Res<()> {
         if changed {
             s.conflict.lock().unwrap().clear();
         }
+        let pause_delay_changed = old.auto_close_on_pause_sec != prefs.auto_close_on_pause_sec;
         *s.prefs.lock().unwrap() = prefs;
+        if pause_delay_changed {
+            DIRTY.store(true, Release);
+        }
         Ok(())
     })
     .await
@@ -762,10 +809,17 @@ fn main() {
                     if update {
                         topo = Instant::now();
                     }
-                    interval = match state.snapshot.lock().unwrap().session.state.as_str() {
-                        "connecting" => 1,
-                        "streaming" | "ready" | "paused" => 3,
-                        _ => 8,
+                    interval = {
+                        let snap = state.snapshot.lock().unwrap();
+                        if snap.session.auto_close_in_sec.is_some() {
+                            1
+                        } else {
+                            match snap.session.state.as_str() {
+                                "connecting" => 1,
+                                "streaming" | "ready" | "paused" => 3,
+                                _ => 8,
+                            }
+                        }
                     };
                     last = Instant::now();
                 }

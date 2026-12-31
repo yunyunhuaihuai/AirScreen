@@ -16,6 +16,7 @@ pub struct Prefs {
     pub start_minimized: bool,
     pub minimize_to_tray: bool,
     pub auto_start_core: bool,
+    pub auto_close_on_pause_sec: Option<u32>,
     pub shortcuts: [String; 3],
 }
 impl Default for Prefs {
@@ -26,6 +27,7 @@ impl Default for Prefs {
             start_minimized: false,
             minimize_to_tray: true,
             auto_start_core: true,
+            auto_close_on_pause_sec: Some(10),
             shortcuts: [
                 "Ctrl+Alt+F9".into(),
                 "Ctrl+Alt+F10".into(),
@@ -87,6 +89,9 @@ fn autorun(enabled: bool) -> std::io::Result<()> {
 pub fn save(p: &Prefs, old: &Prefs) -> Res<()> {
     if !matches!(p.theme.as_str(), "system" | "light" | "dark") {
         return Err("主题无效".into());
+    }
+    if p.auto_close_on_pause_sec.is_some_and(|sec| sec > 600) {
+        return Err("暂停后自动释放时长无效".into());
     }
     let write = || -> std::io::Result<()> {
         let base = dir();
@@ -193,5 +198,21 @@ mod tests {
         assert!(p.auto_start_core);
         assert!(p.minimize_to_tray);
         assert!(!p.auto_start);
+        assert_eq!(p.auto_close_on_pause_sec, Some(10));
+    }
+
+    #[test]
+    fn prefs_auto_close_on_pause_deserializes_null_zero_and_seconds() {
+        let omitted: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.auto_close_on_pause_sec, Some(10));
+
+        let off: Prefs = serde_json::from_str(r#"{"autoCloseOnPauseSec": null}"#).unwrap();
+        assert_eq!(off.auto_close_on_pause_sec, None);
+
+        let immediate: Prefs = serde_json::from_str(r#"{"autoCloseOnPauseSec": 0}"#).unwrap();
+        assert_eq!(immediate.auto_close_on_pause_sec, Some(0));
+
+        let custom: Prefs = serde_json::from_str(r#"{"autoCloseOnPauseSec": 30}"#).unwrap();
+        assert_eq!(custom.auto_close_on_pause_sec, Some(30));
     }
 }
